@@ -1,67 +1,108 @@
-# Distributed Payment Saga
+# Payment Saga
 
-Payment Saga is a money-transfer backend built from four small Go services: an orchestrator, a wallet, a risk service and a notification service.
+Four small Go services that move money between accounts without a shared transaction.
+A transfer touches the wallet, a risk check and a notification, and each of those owns
+its own database, so no single database transaction can cover them. An **orchestrator**
+coordinates the steps as a **saga**: it records its progress in Postgres before every
+call to another service, and when a later step fails it undoes the earlier ones with a
+compensating call.
 
-Moving money looks simple until the steps live in different services. A single transfer has to check the sender's balance, hold the money, ask a risk service for approval, pay the receiver, and tell the user about it. Each service has its own database, so no single database transaction can cover all of them. That raises the real questions:
+**Stack:** Go, Gin, PostgreSQL, Redis, RabbitMQ, Docker Compose, k6
 
-What if the server crashes after the money is held but before it is sent?
-What if the client's request times out and it sends the same transfer again?
-What if the risk service says no after the money is already held?
-What if the notification service is down at the moment the transfer completes?
+## Why I built this
 
-This project answers those with the saga pattern. An orchestrator walks each transfer through a series of steps and saves its progress in Postgres before every call to another service. If something fails after the money is held, the orchestrator runs a compensating step, releasing the hold, to undo it. If the orchestrator itself crashes, a recovery loop finds unfinished transfers and continues them from where they stopped. Every request carries an idempotency key, so a repeated request returns the original transfer instead of creating a second one.
+Most backend projects I had seen rely on one database transaction for correctness.
+I wanted to work on the harder case: several services that can each fail on their own,
+with nothing to roll everything back. Payments are a good fit because mistakes show up
+immediately in the balances. Money that disappears, appears twice or stays stuck can be
+checked with a script, so the tests below check numbers instead of just claiming the
+system works.
 
-I tested these behaviours with an end-to-end suite and a load test. Highlights:
+The questions the project is built around:
 
-I killed the orchestrator in the middle of a transfer and restarted it. The transfer finished, and the sender was debited exactly once.
-20 simultaneous requests with the same key all returned the same transfer.
-A transfer still completed while the notification service was down, and its event was delivered when the service came back.
-After 2,650 transfers under load, total money across all accounts was unchanged and no holds were left pending.
+- What if the server crashes after the money is held but before it is sent?
+- What if a client times out and sends the same transfer again?
+- What if the risk check says no after the money is already held?
+- What if the notification service is down when a transfer completes?
 
+## Contents
 
-## Services
+- [Architecture](#architecture)
+- [How a transfer works](#how-a-transfer-works)
+- [Quick start](#quick-start)
+- [API](#api)
+- [What I tested and the outputs](#what-i-tested-and-the-outputs)
+- [Configuration](#configuration)
+- [Project layout](#project-layout)
+- [Notes](#notes)
 
-| Service | Port | Owns | Role |
-|---|---|---|---|
-| orchestrator | 8090 | `orchestrator_db` (sagas, outbox) | Public API, saga state machine, crash recovery, outbox relay |
-| wallet | 8081 | `wallet_db` (accounts, reservations, ledger) | Hold / commit / release money |
-| risk | 8082 | `risk_db` | Approve or decline (fraud account, > 1,000,000 cents) |
-| notification | 8083 | `notification_db` | Consumes events from RabbitMQ |
-
-> **Honest note on "database per service":** in `docker-compose.yml` all four
-> logical databases live on **one Postgres container** to keep local setup light.
-> They are separate databases with separate connection strings and no
-> cross-database queries, so moving each to its own server is a config change.
-
-## State machine
+## Architecture
 
 ```
-started ──reserve ok──► reserved ──risk approves──► risk_approved ──wallet commit──► committed
-   │                       │
-   │ wallet rejects        └─risk declines──► compensating ──wallet release──► compensated
-   ▼
- failed
+                         Client
+                           |
+                           v
+                  +-----------------+
+                  |  Orchestrator   |  :8090
+                  |  saga + outbox  |
+                  +--------+--------+
+          reserve / commit |  | risk check
+              / release    |  |
+            +--------------+  +--------------+
+            v                                 v
+     +-------------+                   +-------------+
+     |   Wallet    | :8081             |    Risk     | :8082
+     | balances,   |                   |  approve /  |
+     | reservations|                   |   decline   |
+     +-------------+                   +-------------+
+
+     Orchestrator --(outbox relay)--> RabbitMQ --> Notification :8083
 ```
 
-Rules the orchestrator follows:
+| Service | Port | Responsibility |
+|---|---|---|
+| orchestrator | 8090 | Public API, saga state machine, crash recovery, event publishing |
+| wallet | 8081 | Holds, commits and releases money; owns account balances |
+| risk | 8082 | Approves or declines a transfer |
+| notification | 8083 | Reads transfer events from RabbitMQ and stores them |
 
-* Each transition is a **compare-and-set** (`UPDATE ... WHERE status = <old>`), so the
-  request handler, the recovery worker and a second replica can never both advance one saga.
-* Downstream result **inconclusive** (timeout, 5xx): keep the state and retry later. Never guess.
-* Downstream **rejects** (4xx business error): act on it (fail or compensate). Never retried.
-* Once risk has approved, the saga only moves **forward**. A flaky commit is retried, not compensated,
-  because the wallet may already have moved the money.
+Postgres, Redis and RabbitMQ run alongside them. Postgres is one container with four
+separate databases (`orchestrator_db`, `wallet_db`, `risk_db`, `notification_db`); each
+service connects only to its own.
 
-## Run it
+## How a transfer works
 
-Prerequisites: Docker with Compose v2 (`docker compose version`), `curl`, `jq`.
-Optional: [k6](https://k6.io/docs/get-started/installation/) for load tests.
+```
+started --> reserved --> risk_approved --> committed
+               |
+               +-- risk declines --> compensating --> compensated
+
+started --> failed          (wallet refuses the hold, e.g. insufficient funds)
+```
+
+1. **Reserve.** The wallet moves the amount from the sender's available balance into
+   reserved. The money is held but has not reached the receiver.
+2. **Risk check.** Risk declines the `fraud` account and any amount above 1,000,000 cents.
+3. **Commit.** The wallet moves the held amount to the receiver. If risk declined, the
+   orchestrator calls **release** instead and the held amount goes back to the sender.
+4. **Notify.** The final status and an event are written in one database transaction
+   (the outbox). A background loop publishes the event to RabbitMQ and the notification
+   service stores it.
+
+Every request carries an `Idempotency-Key` header. The saga row is inserted first with a
+unique key, so a repeated key returns the existing transfer. A recovery loop checks every
+2 seconds for unfinished sagas that have not changed for 10 seconds and continues them.
+
+## Quick start
+
+Requirements: Docker with Compose v2, `curl`, `jq`. On Windows use a WSL terminal.
+[k6](https://k6.io/docs/get-started/installation/) is only needed for the load test.
 
 ```bash
 git clone https://github.com/T490-hue/Payment-Saga.git
 cd Payment-Saga
-docker compose up -d --build          # first build takes a few minutes
-curl http://localhost:8090/health     # {"status":"ok"}
+docker compose up -d --build
+curl http://localhost:8090/health        # {"status":"ok"}
 ```
 
 Send a transfer:
@@ -73,43 +114,242 @@ curl -s -X POST http://localhost:8090/v1/transfers \
   -d '{"from_account_id":"alice","to_account_id":"bob","amount_cents":500,"currency":"USD"}'
 ```
 
-Repeat the exact command: same saga id comes back, HTTP 200 instead of 201, no second debit.
-
-Inspect balances and the notification:
+Check a balance:
 
 ```bash
 curl http://localhost:8081/v1/accounts/alice -H "X-Internal-Token: dev-internal-token"
-curl http://localhost:8081/v1/audit          -H "X-Internal-Token: dev-internal-token"
-curl http://localhost:8083/v1/notifications/<SAGA_ID> -H "X-Internal-Token: dev-internal-token"
 ```
 
-RabbitMQ UI: http://localhost:15672 (guest / guest).
+Seed accounts (cents): `alice` 5,000,000, `bob` 5,000,000, `carol` 1,000,000, `fraud` 5,000,000.
+RabbitMQ UI: http://localhost:15672 (guest / guest). Stop and wipe data: `docker compose down -v`.
 
-Reset everything (also re-runs `scripts/schema.sql`): `docker compose down -v`.
+## API
 
-## Tests
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/v1/transfers` | Header `Idempotency-Key` required. Body: `from_account_id`, `to_account_id`, `amount_cents`, `currency` (3 letters) |
+| GET | `/v1/transfers/:id` | One transfer |
+| GET | `/v1/transfers` | Latest 50 |
+| GET | `/health` | Health check |
+
+| Code | Meaning |
+|---|---|
+| 201 | Transfer committed |
+| 200 | Repeat of a request that already committed |
+| 202 | Still in progress, retry with the same key |
+| 422 | Failed or compensated, or the key was reused with a different body |
+| 400 | Invalid request |
+
+Wallet, risk and notification endpoints require the `X-Internal-Token` header.
+
+## What I tested and the outputs
+
+Everything here was run against the full Docker Compose stack on a Windows laptop with
+Docker through WSL, using:
 
 ```bash
-bash scripts/run-all-tests.sh       # end-to-end: happy path, risk decline, fraud, insufficient funds,
-                                    # unknown destination, idempotency (+ concurrent duplicates),
-                                    # crash recovery, notification outage, DLQ, load test, invariants
-bash scripts/demo-recovery.sh       # just the crash-recovery proof
-bash scripts/verify-balances.sh     # just the wallet invariants
-k6 run scripts/load-test.js         # load; follow with verify-balances.sh
+bash scripts/run-all-tests.sh
 ```
 
-`verify-balances.sh` checks three things: total money == seed total, `reserved` equals the
-sum of pending holds, and **no hold is left pending** once the system is idle. (A conservation
-check on the total alone cannot detect a hold that is stuck forever.)
-
-
-## Layout
+The suite has 13 numbered tests (test 10 has two checks) and finished with:
 
 ```
-cmd/{orchestrator,wallet,risk,notification}/main.go
-internal/saga     shared types + terminal-state helper
-internal/mq       RabbitMQ topology, confirmed publisher, reconnecting consumer
-internal/store    optional Redis cache for terminal idempotency results
-internal/auth     shared-secret middleware (fails closed)
-scripts/          schema, end-to-end tests, load tests, invariant checker
+=======================================
+  PASSED: 14   FAILED: 0
+=======================================
 ```
+
+Output of each test, copied from the run:
+
+### 1. Normal transfer
+
+alice sends 500 cents to bob.
+
+```
+{"id":"fe1c6dbb-68fe-454f-a769-e7c4fa8acf56","from_account_id":"alice","to_account_id":"bob","amount_cents":500,"currency":"USD","status":"committed","idempotency_key":"t-happy-1796278214"}
+  PASS  committed, 201
+```
+
+### 2. Risk declines a large amount
+
+alice sends 1,500,000 cents. The hold is placed, risk says no, and the hold is released.
+
+```
+  PASS  compensated (hold released)
+```
+
+### 3. Risk declines the fraud account
+
+alice sends 500 cents to `fraud`.
+
+```
+  PASS  compensated
+```
+
+### 4. Insufficient funds
+
+carol (balance 1,000,000) tries to send 9,999,999. No hold is placed.
+
+```
+  PASS  failed (no hold placed), answered in 0s
+```
+
+### 5. Destination account does not exist
+
+alice sends to `nobody`. The wallet refuses before holding anything, so no money can vanish.
+
+```
+  PASS  failed
+```
+
+### 6. Same idempotency key sent twice
+
+```
+  PASS  same saga 91a7737a-fac9-45f4-97d1-3629f4371c2e (201 then 200)
+```
+
+Both requests returned the same saga id. The first returned HTTP 201, the repeat returned 200.
+
+### 7. Same key, different amount
+
+```
+  PASS  422 key reuse rejected
+```
+
+### 8. 20 parallel requests with the same key
+
+```
+  PASS  all 20 responses refer to ONE saga
+```
+
+### 9. Crash recovery
+
+The orchestrator is started with `PAUSE_AFTER=reserved`, so it stalls right after the wallet
+hold. A transfer is sent, the orchestrator is killed and restarted, and the same key is sent
+again until the transfer finishes. Run on its own with `bash scripts/demo-recovery.sh`.
+
+```
+=== Crash Recovery Demo (key: recovery-demo-1796278215) ===
+alice total before: 5005165
+1. Start orchestrator with PAUSE_AFTER=reserved (stalls right after the wallet hold)...
+2. Send the transfer in the background; it will stall at 'reserved'...
+   pending holds in wallet: 1 (alice's money is held, Bob has not received it)
+3. Killing orchestrator (simulated crash)...
+4. Restarting orchestrator (no pause)...
+5. Replaying the SAME idempotency key until the recovery worker finishes the saga (max ~60s)...
+   attempt 1: status=reserved
+   attempt 2: status=reserved
+   attempt 3: status=reserved
+   attempt 4: status=committed
+{
+  "id": "f01e38c0-ebb9-4b2f-ba10-1ebba387b584",
+  "from_account_id": "alice",
+  "to_account_id": "bob",
+  "amount_cents": 1000,
+  "currency": "USD",
+  "status": "committed",
+  "idempotency_key": "recovery-demo-1796278215"
+}
+alice total after: 5004165  (expected 5004165)
+PASS: saga committed exactly once after crash recovery
+```
+
+Alice's total dropped by exactly 1,000.
+
+### 10. Notification service down
+
+The notification service is stopped, a transfer is sent, then the service is started again.
+
+```
+  PASS  committed with notification service DOWN
+  PASS  event delivered after notification came back
+```
+
+### 11. Dead-letter queue
+
+An invalid message (`not-json`) is published straight to RabbitMQ. The consumer cannot read it,
+RabbitMQ redelivers it, and after the delivery limit it moves to `notification.transfer.dlq`.
+The test checks that the queue count goes up.
+
+```
+  PASS  poison message dead-lettered (DLQ 1 -> 2)
+```
+
+### 12. Load test
+
+`k6 run scripts/load-test.js`: 10 virtual users for 60 seconds (10 s ramp up, 40 s steady,
+10 s ramp down), random transfers of 1 to 500 cents between alice, bob and carol.
+
+```
+     ✓ status is 201 or 202
+
+     checks.........................: 100.00% 2650 out of 2650
+     http_req_duration..............: avg=87.96ms  min=25.31ms  med=85.09ms  max=274.97ms p(90)=124.97ms p(95)=139.78ms
+   ✓ http_req_failed................: 0.00%   0 out of 2650
+     http_reqs......................: 2650    44.112704/s
+   ✓ saga_duration_ms...............: avg=88.14ms  min=25ms     med=85ms     max=275ms    p(90)=125ms    p(95)=140ms
+   ✓ transfers_committed............: 2650    44.112704/s
+
+running (1m00.1s), 00/10 VUs, 2650 complete and 0 interrupted iterations
+  PASS  k6 thresholds met
+```
+
+| Metric | Value |
+|---|---|
+| Requests | 2,650 |
+| Committed | 2,650 |
+| Failed requests | 0 (0.00%) |
+| Throughput | about 44 requests/second |
+| Response time, median / p95 / max | 85 ms / 140 ms / 275 ms |
+
+These figures depend on the machine they were run on.
+
+### 13. Wallet balance check
+
+After the load test, `scripts/verify-balances.sh` waits for unfinished sagas to finish and
+checks the wallet:
+
+```
+  Account       Available       Reserved          Total
+  alice           4985408              0        4985408
+  bob             5003908              0        5003908
+  carol           1010684              0        1010684
+  fraud           5000000              0        5000000
+
+  PASS 1: total 16000000 == seed 16000000
+  PASS 2: reserved 0 == pending holds 0
+  PASS 3: no leaked holds
+```
+
+The three checks are: total money equals the starting total, the reserved balances match the
+pending holds, and no holds are left pending. The balances include every earlier test in the
+same run, which is why they differ from the starting values.
+
+
+## Project layout
+
+```
+cmd/
+  orchestrator/   public API, saga engine, recovery loop, outbox relay
+  wallet/         holds, commits, releases, audit
+  risk/           approve / decline rules
+  notification/   RabbitMQ consumer and notification lookup
+internal/
+  saga/           shared types and statuses
+  mq/             RabbitMQ topology, publisher, consumer
+  store/          Redis cache for finished idempotency results
+  auth/           internal token check
+scripts/
+  schema.sql          databases and tables
+  run-all-tests.sh    end-to-end suite
+  demo-recovery.sh    crash recovery demo
+  verify-balances.sh  wallet balance checks
+  load-test.js        k6 load test
+  k6-idempotency.js   k6 script for idempotency lookups
+```
+
+## Notes
+
+- The client-facing API has no authentication. Only the internal service endpoints use the shared token.
+- Events are delivered at least once, so a duplicate is possible. The notification service ignores duplicates (unique on saga id and event type).
+- The token and database passwords in `docker-compose.yml` are for local development only.
