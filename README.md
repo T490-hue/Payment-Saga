@@ -342,8 +342,3 @@ scripts/
   k6-idempotency.js   k6 script for idempotency lookups
 ```
 
-## Notes
-
-- The client-facing API has no authentication. Only the internal service endpoints use the shared token.
-- Events are delivered at least once, so a duplicate is possible. The notification service ignores duplicates (unique on saga id and event type).
-- The token and database passwords in `docker-compose.yml` are for local development only.
