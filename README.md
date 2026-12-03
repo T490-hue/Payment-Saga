@@ -1,11 +1,6 @@
 # Payment Saga
 
-Four small Go services that move money between accounts without a shared transaction.
-A transfer touches the wallet, a risk check and a notification, and each of those owns
-its own database, so no single database transaction can cover them. An **orchestrator**
-coordinates the steps as a **saga**: it records its progress in Postgres before every
-call to another service, and when a later step fails it undoes the earlier ones with a
-compensating call.
+Payment Saga is a money-transfer backend built from four small Go services: an orchestrator, a wallet, a risk service and a notification service.
 
 **Stack:** Go, Gin, PostgreSQL, Redis, RabbitMQ, Docker Compose, k6
 
