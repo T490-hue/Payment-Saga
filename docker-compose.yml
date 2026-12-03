@@ -1,0 +1,100 @@
+# Requires Docker Compose v2 ("docker compose", not "docker-compose").
+# NOTE: dev credentials below are for local use only.
+
+x-service-env: &internal-token
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: saga
+      POSTGRES_PASSWORD: saga
+      POSTGRES_DB: saga
+    volumes:
+      - ./scripts/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saga"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports:
+      - "15672:15672"   # management UI: guest / guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      retries: 10
+
+  wallet:
+    build: { context: ., args: { SERVICE: wallet } }
+    restart: unless-stopped
+    environment:
+      <<: *internal-token
+      DATABASE_URL: postgres://saga:saga@postgres:5432/wallet_db?sslmode=disable
+      GIN_MODE: release
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health >/dev/null || exit 1"]
+      interval: 5s
+      retries: 10
+    ports: ["8081:8080"]
+
+  risk:
+    build: { context: ., args: { SERVICE: risk } }
+    restart: unless-stopped
+    environment:
+      <<: *internal-token
+      DATABASE_URL: postgres://saga:saga@postgres:5432/risk_db?sslmode=disable
+      GIN_MODE: release
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health >/dev/null || exit 1"]
+      interval: 5s
+      retries: 10
+    ports: ["8082:8080"]
+
+  notification:
+    build: { context: ., args: { SERVICE: notification } }
+    restart: unless-stopped
+    environment:
+      <<: *internal-token
+      DATABASE_URL: postgres://saga:saga@postgres:5432/notification_db?sslmode=disable
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      GIN_MODE: release
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    ports: ["8083:8080"]
+
+  orchestrator:
+    build: { context: ., args: { SERVICE: orchestrator } }
+    restart: unless-stopped
+    environment:
+      <<: *internal-token
+      DATABASE_URL: postgres://saga:saga@postgres:5432/orchestrator_db?sslmode=disable
+      REDIS_ADDR: redis:6379
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      WALLET_URL: http://wallet:8080
+      RISK_URL: http://risk:8080
+      IDEMPOTENCY_CACHE: ${IDEMPOTENCY_CACHE:-redis}   # redis | postgres
+      RECOVERY_STALE_AFTER: ${RECOVERY_STALE_AFTER:-10s}
+      PAUSE_AFTER: ${PAUSE_AFTER:-}                    # demo only: "reserved"
+      GIN_MODE: release
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis:    { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      wallet:   { condition: service_healthy }
+      risk:     { condition: service_healthy }
+    ports: ["8090:8080"]
