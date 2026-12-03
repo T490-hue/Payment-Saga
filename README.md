@@ -1,6 +1,11 @@
 # Payment Saga
 
-Payment Saga is a money-transfer backend built from four small Go services: an orchestrator, a wallet, a risk service and a notification service.
+Four small Go services that move money between accounts without a shared transaction.
+A transfer touches the wallet, a risk check and a notification, and each of those owns
+its own database, so no single database transaction can cover them. An **orchestrator**
+coordinates the steps as a **saga**: it records its progress in Postgres before every
+call to another service, and when a later step fails it undoes the earlier ones with a
+compensating call.
 
 **Stack:** Go, Gin, PostgreSQL, Redis, RabbitMQ, Docker Compose, k6
 
@@ -22,7 +27,7 @@ The questions the project is built around:
 
 ## Contents
 
-- [Architecture](#architecture)
+- [How the services work together](#how-the-services-work-together)
 - [How a transfer works](#how-a-transfer-works)
 - [Quick start](#quick-start)
 - [API](#api)
@@ -31,28 +36,28 @@ The questions the project is built around:
 - [Project layout](#project-layout)
 - [Notes](#notes)
 
-## Architecture
+## How the services work together
 
-```
-                         Client
-                           |
-                           v
-                  +-----------------+
-                  |  Orchestrator   |  :8090
-                  |  saga + outbox  |
-                  +--------+--------+
-          reserve / commit |  | risk check
-              / release    |  |
-            +--------------+  +--------------+
-            v                                 v
-     +-------------+                   +-------------+
-     |   Wallet    | :8081             |    Risk     | :8082
-     | balances,   |                   |  approve /  |
-     | reservations|                   |   decline   |
-     +-------------+                   +-------------+
+The client only ever talks to the **orchestrator**. It never calls the wallet, risk or
+notification services directly.
 
-     Orchestrator --(outbox relay)--> RabbitMQ --> Notification :8083
-```
+1. The client sends `POST /v1/transfers` to the orchestrator (port 8090) with an
+   `Idempotency-Key` header.
+2. The orchestrator saves a new saga row in its own database with the status `started`.
+3. It calls the **wallet** (port 8081) to reserve the money. The wallet holds the amount
+   on the sender's account.
+4. It calls the **risk** service (port 8082). Risk answers approved or declined.
+5. If risk approved, the orchestrator tells the wallet to commit, which pays the receiver.
+   If risk declined, it tells the wallet to release, which gives the held money back to the sender.
+6. The orchestrator saves the final status and an event row in one database transaction.
+7. A background loop in the orchestrator publishes that event to **RabbitMQ**. The
+   **notification** service (port 8083) reads it from the queue and stores it. This happens
+   after the transfer is already final, so a slow or stopped notification service does not
+   change the transfer.
+
+Each service has its own database. Postgres runs as one container with four separate
+databases (`orchestrator_db`, `wallet_db`, `risk_db`, `notification_db`), and each service
+connects only to its own. Redis is used only to cache finished idempotency results.
 
 | Service | Port | Responsibility |
 |---|---|---|
@@ -60,10 +65,6 @@ The questions the project is built around:
 | wallet | 8081 | Holds, commits and releases money; owns account balances |
 | risk | 8082 | Approves or declines a transfer |
 | notification | 8083 | Reads transfer events from RabbitMQ and stores them |
-
-Postgres, Redis and RabbitMQ run alongside them. Postgres is one container with four
-separate databases (`orchestrator_db`, `wallet_db`, `risk_db`, `notification_db`); each
-service connects only to its own.
 
 ## How a transfer works
 
@@ -149,9 +150,7 @@ bash scripts/run-all-tests.sh
 The suite has 13 numbered tests (test 10 has two checks) and finished with:
 
 ```
-=======================================
   PASSED: 14   FAILED: 0
-=======================================
 ```
 
 Output of each test, copied from the run:
