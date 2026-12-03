@@ -112,7 +112,6 @@ Reset everything (also re-runs `scripts/schema.sql`): `docker compose down -v`.
 ## Tests
 
 ```bash
-go test ./...                       # unit tests
 bash scripts/run-all-tests.sh       # end-to-end: happy path, risk decline, fraud, insufficient funds,
                                     # unknown destination, idempotency (+ concurrent duplicates),
                                     # crash recovery, notification outage, DLQ, load test, invariants
