@@ -52,28 +52,6 @@ Rules the orchestrator follows:
 * Once risk has approved, the saga only moves **forward**. A flaky commit is retried, not compensated,
   because the wallet may already have moved the money.
 
-## Guarantees and how each one is achieved
-
-| Guarantee | Mechanism |
-|---|---|
-| A retried request never creates a second transfer | `sagas.idempotency_key UNIQUE` + `INSERT ... ON CONFLICT DO NOTHING`. Race-free for concurrent duplicates. Same key with a different body is rejected (422). |
-| Redis can never serve a stale answer | Only **terminal** results are cached; they never change. Redis is optional (`IDEMPOTENCY_CACHE=postgres`). |
-| Crash at any point does not lose or duplicate a transfer | Status is persisted before each call. A recovery worker (start-up **and** every 2s) resumes unfinished sagas using `FOR UPDATE SKIP LOCKED` as a lease. |
-| No double-reserve / double-commit | Wallet keys everything on `saga_id`; commit and release row-lock the reservation so they cannot both run. |
-| Wallet commit pays the amount that was held | Commit/release read account and amount from the stored reservation, not from the request. |
-| No deadlocks on opposite transfers (A→B and B→A) | Commit locks both account rows in sorted order. |
-| Balances can't go negative or create money | `CHECK (available_cents >= 0)`, `CHECK (reserved_cents >= 0)`, destination must exist, every update must affect exactly one row. |
-| An event is never lost between "committed" and "published" | **Transactional outbox**: status change and outbox row commit in one local Postgres transaction. A relay publishes with **publisher confirms** and marks rows published. |
-| Notification failure never touches balances | Notification is fully async, behind the outbox. |
-| A poison message doesn't loop forever | Quorum queue with `x-delivery-limit=5` + dead-letter exchange → `notification.transfer.dlq`. |
-
-### What it does NOT claim
-
-* Delivery is **at-least-once**; the notification consumer de-duplicates on `(saga_id, event_type)`.
-* A single Postgres container is a single point of failure in this demo setup.
-* The client-facing API has no authentication (internal endpoints use a shared token).
-* No performance numbers are published here. Run the scripts and record your own (see below).
-
 ## Run it
 
 Prerequisites: Docker with Compose v2 (`docker compose version`), `curl`, `jq`.
