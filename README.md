@@ -124,23 +124,6 @@ k6 run scripts/load-test.js         # load; follow with verify-balances.sh
 sum of pending holds, and **no hold is left pending** once the system is idle. (A conservation
 check on the total alone cannot detect a hold that is stuck forever.)
 
-### Measuring the Redis idempotency cache yourself
-
-```bash
-IDEMPOTENCY_CACHE=redis    docker compose up -d --force-recreate orchestrator && k6 run scripts/k6-idempotency.js
-IDEMPOTENCY_CACHE=postgres docker compose up -d --force-recreate orchestrator && k6 run scripts/k6-idempotency.js
-```
-
-Compare `http_req_duration` p(95) and put your own numbers here.
-
-## Configuration
-
-| Variable | Service | Meaning |
-|---|---|---|
-| `INTERNAL_TOKEN` | all | Shared secret for internal endpoints. Services refuse to start without it. |
-| `IDEMPOTENCY_CACHE` | orchestrator | `redis` (default) or `postgres` |
-| `RECOVERY_STALE_AFTER` | orchestrator | How long an unfinished saga sits before recovery picks it up (default `10s`) |
-| `PAUSE_AFTER=reserved` | orchestrator | Demo only: stall the first saga after the hold so you can kill the process |
 
 ## Layout
 
