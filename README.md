@@ -1,13 +1,23 @@
 # Distributed Payment Saga
 
-Four small Go services that move money between accounts **without a shared
-transaction**. A transfer touches wallet, risk and notification. The
-orchestrator coordinates them with the **saga pattern**: it records its progress
-in Postgres before every downstream call, every downstream call is idempotent,
-and failures are undone with compensating calls.
+Payment Saga is a money-transfer backend built from four small Go services: an orchestrator, a wallet, a risk service and a notification service.
 
-The point of the project is *correctness across process boundaries under
-partial failure*: crashes, retries, duplicate requests and a broker outage.
+Moving money looks simple until the steps live in different services. A single transfer has to check the sender's balance, hold the money, ask a risk service for approval, pay the receiver, and tell the user about it. Each service has its own database, so no single database transaction can cover all of them. That raises the real questions:
+
+What if the server crashes after the money is held but before it is sent?
+What if the client's request times out and it sends the same transfer again?
+What if the risk service says no after the money is already held?
+What if the notification service is down at the moment the transfer completes?
+
+This project answers those with the saga pattern. An orchestrator walks each transfer through a series of steps and saves its progress in Postgres before every call to another service. If something fails after the money is held, the orchestrator runs a compensating step, releasing the hold, to undo it. If the orchestrator itself crashes, a recovery loop finds unfinished transfers and continues them from where they stopped. Every request carries an idempotency key, so a repeated request returns the original transfer instead of creating a second one.
+
+I tested these behaviours with an end-to-end suite and a load test. Highlights:
+
+I killed the orchestrator in the middle of a transfer and restarted it. The transfer finished, and the sender was debited exactly once.
+20 simultaneous requests with the same key all returned the same transfer.
+A transfer still completed while the notification service was down, and its event was delivered when the service came back.
+After 2,650 transfers under load, total money across all accounts was unchanged and no holds were left pending.
+
 
 ## Services
 
